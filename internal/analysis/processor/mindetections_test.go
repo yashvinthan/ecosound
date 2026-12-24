@@ -1,0 +1,1072 @@
+package processor
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tphakala/birdnet-go/internal/classifier"
+	"github.com/tphakala/birdnet-go/internal/conf"
+	"github.com/tphakala/birdnet-go/internal/logger/logtest"
+)
+
+// TestCalculateMinDetections_AllLevels verifies that each filtering level (0-5)
+// produces the correct minDetections value according to the specification:
+// levels 1 to 5 at their minimum overlap and level 0 at 2.4. In this table level 1
+// also has rows below and above its minimum overlap, and level 3 one above it.
+func TestCalculateMinDetections_AllLevels(t *testing.T) {
+	tests := []struct {
+		name        string
+		level       int
+		overlap     float64
+		expectedMin int
+		description string
+	}{
+		{
+			name:        "level_0_off",
+			level:       0,
+			overlap:     2.4,
+			expectedMin: 1,
+			description: "Level 0 (Off): No filtering, requires only 1 detection",
+		},
+		{
+			name:        "level_1_lenient",
+			level:       1,
+			overlap:     2.0,
+			expectedMin: 2,
+			description: "Level 1 (Lenient): overlap 2.0, step 1.0s, max 6 in 6s, 20% = 2",
+		},
+		{
+			name:        "level_2_moderate",
+			level:       2,
+			overlap:     2.2,
+			expectedMin: 3,
+			description: "Level 2 (Moderate): overlap 2.2, step 0.8s, max ~8 in 6s, 30% = 3",
+		},
+		{
+			name:        "level_3_balanced",
+			level:       3,
+			overlap:     2.4,
+			expectedMin: 5,
+			description: "Level 3 (Balanced): overlap 2.4, step 0.6s, max 10 in 6s, 50% = 5 (original)",
+		},
+		{
+			name:        "level_4_strict",
+			level:       4,
+			overlap:     2.7,
+			expectedMin: 12,
+			description: "Level 4 (Strict): overlap 2.7, step 0.3s, max 20 in 6s, 60% = 12",
+		},
+		{
+			name:        "level_5_maximum",
+			level:       5,
+			overlap:     2.8,
+			expectedMin: 21,
+			description: "Level 5 (Maximum): overlap 2.8, step 0.2s, max 30 in 6s, 70% = 21",
+		},
+		{
+			name:        "level_1_overlap_1.5_below_minimum",
+			level:       1,
+			overlap:     1.5,
+			expectedMin: 1,
+			description: "Level 1 (Lenient): overlap 1.5, step 1.5s, max 4 in 6s, 20% = 0.8, at least 1",
+		},
+		{
+			name:        "level_1_overlap_2.5_above_minimum",
+			level:       1,
+			overlap:     2.5,
+			expectedMin: 3,
+			description: "Level 1 (Lenient): overlap 2.5, step 0.5s, max 12 in 6s, 20% = 2.4, rounded up to 3",
+		},
+		{
+			name:        "level_3_overlap_2.6_above_minimum",
+			level:       3,
+			overlap:     2.6,
+			expectedMin: 8,
+			description: "Level 3 (Balanced): overlap 2.6, step 0.4s, max 15 in 6s, 50% = 7.5, rounded up to 8",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &Processor{
+				Settings: &conf.Settings{
+					Realtime: conf.RealtimeSettings{
+						FalsePositiveFilter: conf.FalsePositiveFilterSettings{
+							Level: tt.level,
+						},
+						Audio: conf.AudioSettings{
+							Export: conf.ExportSettings{
+								Length:     15,
+								PreCapture: 3,
+							},
+						},
+					},
+					BirdNET: conf.BirdNETConfig{
+						Overlap: tt.overlap,
+					},
+				},
+			}
+
+			result := p.calculateMinDetections()
+
+			assert.Equal(t, tt.expectedMin, result, "%s\nLevel=%d, Overlap=%.1f",
+				tt.description, tt.level, tt.overlap)
+			assert.Equal(t, result, p.calculateMinDetections(), "second call must match the first")
+		})
+	}
+}
+
+// TestGetRecommendedLevelForOverlap verifies the smart migration logic
+// that recommends appropriate filtering levels based on overlap.
+func TestGetRecommendedLevelForOverlap(t *testing.T) {
+	tests := []struct {
+		overlap       float64
+		expectedLevel int
+	}{
+		{0.0, 0}, // Very low overlap -> Level 0
+		{1.5, 0}, // Low overlap -> Level 0
+		{2.0, 1}, // Can support Level 1
+		{2.2, 2}, // Can support Level 2
+		{2.4, 3}, // Can support Level 3
+		{2.7, 4}, // Can support Level 4
+		{2.8, 5}, // Can support Level 5
+		{2.9, 5}, // High overlap -> Level 5
+	}
+
+	for _, tt := range tests {
+		assert.Equal(t, tt.expectedLevel, getRecommendedLevelForOverlap(tt.overlap), "Overlap %.1f", tt.overlap)
+	}
+}
+
+// TestHelperFunctions verifies all helper functions return correct values.
+func TestHelperFunctions(t *testing.T) {
+	t.Run("getMinimumOverlapForLevel", func(t *testing.T) {
+		tests := []struct {
+			level      int
+			minOverlap float64
+		}{
+			{0, 0.0},
+			{1, 2.0},
+			{2, 2.2},
+			{3, 2.4},
+			{4, 2.7},
+			{5, 2.8},
+			{99, 2.2}, // Invalid level should return default (Moderate)
+			{-1, 2.2}, // Invalid level should return default (Moderate)
+		}
+
+		for _, tt := range tests {
+			result := getMinimumOverlapForLevel(tt.level)
+			assert.InDelta(t, tt.minOverlap, result, 0, "Level %d", tt.level)
+		}
+	})
+
+	t.Run("getThresholdForLevel", func(t *testing.T) {
+		// Levels 1 to 5 are pinned through the confirmation counts of
+		// TestCalculateMinDetections_AllLevels and TestMinDetections_ParityFixture.
+		tests := []struct {
+			level     int
+			threshold float64
+		}{
+			{0, 0.0},
+			{99, 0.30}, // Invalid level should return default (Moderate)
+			{-1, 0.30}, // Invalid level should return default (Moderate)
+		}
+
+		for _, tt := range tests {
+			result := getThresholdForLevel(tt.level)
+			assert.InDelta(t, tt.threshold, result, 0, "Level %d", tt.level)
+		}
+	})
+
+	t.Run("getLevelName", func(t *testing.T) {
+		tests := []struct {
+			level int
+			name  string
+		}{
+			{0, "Off"},
+			{1, "Lenient"},
+			{2, "Moderate"},
+			{3, "Balanced"},
+			{4, "Strict"},
+			{5, "Maximum"},
+			{99, "Unknown"}, // Invalid level should return "Unknown"
+			{-1, "Unknown"}, // Invalid level should return "Unknown"
+		}
+
+		for _, tt := range tests {
+			result := getLevelName(tt.level)
+			assert.Equal(t, tt.name, result, "Level %d", tt.level)
+		}
+	})
+
+	t.Run("getLevelDescription", func(t *testing.T) {
+		tests := []struct {
+			level         int
+			shouldContain []string // Verify key phrases are present
+		}{
+			{0, []string{"No filtering", "Default", "BirdNET-Pi"}},
+			{1, []string{"Lenient", "2 confirmations", "RTSP", "surveillance"}},
+			{2, []string{"Moderate", "3 confirmations", "Balanced", "hobby"}},
+			{3, []string{"Balanced", "5 confirmations", "Original", "pre-September"}},
+			{4, []string{"Strict", "12 confirmations", "high-quality"}},
+			{5, []string{"Maximum", "21 confirmations", "professional-grade"}},
+		}
+
+		for _, tt := range tests {
+			result := getLevelDescription(tt.level)
+			assert.NotEmpty(t, result, "Level %d: got empty description", tt.level)
+
+			for _, phrase := range tt.shouldContain {
+				assert.Contains(t, result, phrase, "Level %d: description missing expected phrase", tt.level)
+			}
+		}
+
+		// No description makes a fixed hardware claim.
+		for level := 0; level <= 5; level++ {
+			assert.NotContains(t, getLevelDescription(level), "RPi", "Level %d", level)
+		}
+
+		// Test invalid level
+		result := getLevelDescription(99)
+		assert.Contains(t, result, "Unknown", "Invalid level should return 'Unknown'")
+	})
+}
+
+// TestCalculateMinDetections verifies that the minimum detection threshold
+// is calculated based only on overlap setting (not clip length) to filter
+// false positives through repeated detection confirmation.
+// NOTE: This test uses Level 3 (Balanced) which has 50% threshold (original behavior)
+func TestCalculateMinDetections(t *testing.T) {
+	tests := []struct {
+		name        string
+		overlap     float64
+		expectedMin int
+		description string
+	}{
+		{
+			name:        "no_overlap",
+			overlap:     0.0,
+			expectedMin: 1,
+			description: "No overlap means no repeated confirmation possible, require only 1 detection",
+		},
+		{
+			name:        "low_overlap_1.5",
+			overlap:     1.5,
+			expectedMin: 2,
+			description: "Overlap 1.5: step=1.5s, max 4 detections per 6s, require 2 (50% of 4)",
+		},
+		{
+			name:        "medium_overlap_2.0",
+			overlap:     2.0,
+			expectedMin: 3,
+			description: "Overlap 2.0: step=1.0s, max 6 detections per 6s, require 3 (50% of 6)",
+		},
+		{
+			name:        "high_overlap_2.2",
+			overlap:     2.2,
+			expectedMin: 4,
+			description: "Overlap 2.2: step=0.8s, max ~8 detections per 6s, require 4 (50% of 8)",
+		},
+		{
+			name:        "high_overlap_2.4",
+			overlap:     2.4,
+			expectedMin: 5,
+			description: "Overlap 2.4: step=0.6s, max 10 detections per 6s, require 5 (50% of 10)",
+		},
+		{
+			name:        "very_high_overlap_2.5",
+			overlap:     2.5,
+			expectedMin: 6,
+			description: "Overlap 2.5: step=0.5s, max 12 detections per 6s, require 6 (50% of 12)",
+		},
+		{
+			name:        "extreme_overlap_2.7",
+			overlap:     2.7,
+			expectedMin: 10,
+			description: "Overlap 2.7: step=0.3s, max 20 detections per 6s, require 10 (50% of 20)",
+		},
+		{
+			name:        "extreme_overlap_2.8",
+			overlap:     2.8,
+			expectedMin: 15,
+			description: "Overlap 2.8: step=0.2s, max 30 detections per 6s, require 15 (50% of 30)",
+		},
+		{
+			name:        "extreme_overlap_2.85",
+			overlap:     2.85,
+			expectedMin: 20,
+			description: "Overlap 2.85: step=0.15s, max 40 detections per 6s, require 20 (50% of 40) - tests epsilon fix",
+		},
+		{
+			name:        "near_max_overlap_2.9",
+			overlap:     2.9,
+			expectedMin: 30,
+			description: "Overlap 2.9: step=0.1s, max 60 detections per 6s, require 30 (50% of 60)",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Create processor with test settings
+			// Use Level 3 (Balanced) which has 50% threshold - the original behavior
+			// Note: captureLength and preCapture should NOT affect the result
+			p := &Processor{
+				Settings: &conf.Settings{
+					Realtime: conf.RealtimeSettings{
+						FalsePositiveFilter: conf.FalsePositiveFilterSettings{
+							Level: 3, // Balanced (50% threshold - original behavior)
+						},
+						Audio: conf.AudioSettings{
+							Export: conf.ExportSettings{
+								Length:     15, // arbitrary value, should not affect result
+								PreCapture: 3,  // arbitrary value, should not affect result
+							},
+						},
+					},
+					BirdNET: conf.BirdNETConfig{
+						Overlap: tt.overlap,
+					},
+				},
+			}
+
+			result := p.calculateMinDetections()
+
+			assert.Equal(t, tt.expectedMin, result, "%s\nOverlap=%.1f",
+				tt.description, tt.overlap)
+		})
+	}
+}
+
+// TestCalculateMinDetectionsIndependentOfClipLength verifies that
+// audio clip length settings do NOT affect minDetections calculation.
+// This is the fix for issue #1314.
+// NOTE: Uses Level 2 (Moderate, 30% threshold) for realistic test values
+func TestCalculateMinDetectionsIndependentOfClipLength(t *testing.T) {
+	tests := []struct {
+		name           string
+		level          int
+		overlap        float64
+		clipConfigs    []struct{ length, preCapture int }
+		expectedMinDet int
+		description    string
+	}{
+		{
+			name:    "overlap_2.2_various_clip_lengths",
+			level:   2, // Moderate (30%)
+			overlap: 2.2,
+			clipConfigs: []struct{ length, preCapture int }{
+				{15, 3},  // default
+				{30, 5},  // medium
+				{60, 15}, // long (user's config from issue #1314)
+				{60, 30}, // very long pre-capture
+				{10, 0},  // short, no pre-capture
+			},
+			expectedMinDet: 3, // Level 2 with overlap 2.2: step=0.8s, max ~8 in 6s, 30% = 3
+			description:    "Overlap 2.2 with Level 2 should always require 3 detections regardless of clip length",
+		},
+		{
+			name:    "overlap_2.4_various_clip_lengths",
+			level:   2, // Moderate (30%)
+			overlap: 2.4,
+			clipConfigs: []struct{ length, preCapture int }{
+				{15, 3},
+				{45, 10},
+				{60, 20},
+			},
+			expectedMinDet: 3, // Level 2 with overlap 2.4: step=0.6s, max 10 in 6s, 30% = 3
+			description:    "Overlap 2.4 with Level 2 should always require 3 detections regardless of clip length",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for i, config := range tt.clipConfigs {
+				p := &Processor{
+					Settings: &conf.Settings{
+						Realtime: conf.RealtimeSettings{
+							FalsePositiveFilter: conf.FalsePositiveFilterSettings{
+								Level: tt.level,
+							},
+							Audio: conf.AudioSettings{
+								Export: conf.ExportSettings{
+									Length:     config.length,
+									PreCapture: config.preCapture,
+								},
+							},
+						},
+						BirdNET: conf.BirdNETConfig{
+							Overlap: tt.overlap,
+						},
+					},
+				}
+
+				result := p.calculateMinDetections()
+
+				assert.Equal(t, tt.expectedMinDet, result,
+					"%s\nConfig %d (length=%ds, preCapture=%ds): Clip length should NOT affect minDetections!",
+					tt.description, i+1, config.length, config.preCapture)
+			}
+		})
+	}
+}
+
+// TestSuggestLevelForDisabledFilter pins what the startup log tells an operator
+// who has the false positive filter off: the level their overlap supports, or
+// no recommendation when it supports none. The mapping from overlap to level is
+// pinned by TestGetRecommendedLevelForOverlap. Not parallel: it replaces the
+// global logger.
+func TestSuggestLevelForDisabledFilter(t *testing.T) {
+	const disabledMsg = `msg="False positive filtering is disabled"`
+
+	t.Run("overlap_supports_a_level", func(t *testing.T) {
+		buf := logtest.CaptureBuffer(t)
+
+		suggestLevelForDisabledFilter(2.4)
+
+		out := buf.String()
+		assert.Contains(t, out, "level=INFO")
+		assert.Contains(t, out, disabledMsg)
+		assert.Contains(t, out, "recommended_level=3")
+		assert.Contains(t, out, "recommended_level_name=Balanced")
+		assert.Contains(t, out, "level 3 (Balanced) which matches your current overlap 2.4")
+	})
+
+	t.Run("low_overlap_gives_no_recommendation", func(t *testing.T) {
+		buf := logtest.CaptureBuffer(t)
+
+		suggestLevelForDisabledFilter(1.5)
+
+		out := buf.String()
+		assert.Contains(t, out, "level=INFO")
+		assert.Contains(t, out, disabledMsg)
+		assert.NotContains(t, out, "recommended_level")
+		assert.NotContains(t, out, "Consider enabling")
+	})
+}
+
+// TestValidateOverlapForLevel pins the startup log for an enabled filter level:
+// a Warn that names the level, both overlaps, the count and the level the
+// overlap does support when the overlap is below the level's minimum, and an
+// Info when the overlap meets it, including exactly at the minimum. Not
+// parallel: it replaces the global logger.
+func TestValidateOverlapForLevel(t *testing.T) {
+	t.Run("below_minimum_warns", func(t *testing.T) {
+		buf := logtest.CaptureBuffer(t)
+
+		validateOverlapForLevel(3, 2.2, 2.4, 4)
+
+		out := buf.String()
+		assert.Contains(t, out, "level=WARN")
+		assert.NotContains(t, out, "level=INFO")
+		assert.Contains(t, out, `msg="Overlap below recommended minimum for filtering level"`)
+		assert.Contains(t, out, " level=3 ")
+		assert.Contains(t, out, "level_name=Balanced")
+		assert.Contains(t, out, "min_overlap=2.4")
+		assert.Contains(t, out, "configured_overlap=2.2")
+		assert.Contains(t, out, "configured_min_detections=4")
+		assert.Contains(t, out, "recommended_level_for_overlap=2")
+	})
+
+	t.Run("at_minimum_is_configured", func(t *testing.T) {
+		buf := logtest.CaptureBuffer(t)
+
+		validateOverlapForLevel(3, 2.4, 2.4, 5)
+
+		out := buf.String()
+		assert.Contains(t, out, "level=INFO")
+		assert.NotContains(t, out, "level=WARN")
+		assert.Contains(t, out, `msg="False positive filtering configured"`)
+		assert.Contains(t, out, " level=3 ")
+		assert.Contains(t, out, "configured_min_detections=5")
+	})
+}
+
+// TestValidateAndLogFilterConfig_LevelRange verifies that a filter level inside
+// 0 to 5 is left as configured and that a level outside it is reset to 0.
+func TestValidateAndLogFilterConfig_LevelRange(t *testing.T) {
+	tests := []struct {
+		name          string
+		initialLevel  int
+		overlap       float64
+		expectedLevel int
+	}{
+		{name: "level_0_stays_off", initialLevel: 0, overlap: 2.4, expectedLevel: 0},
+		{name: "level_1_stays", initialLevel: 1, overlap: 2.0, expectedLevel: 1},
+		{name: "level_3_stays", initialLevel: 3, overlap: 2.4, expectedLevel: 3},
+		{name: "level_4_stays", initialLevel: 4, overlap: 2.7, expectedLevel: 4},
+		{name: "level_5_stays", initialLevel: 5, overlap: 2.8, expectedLevel: 5},
+		{name: "negative_level_resets_to_zero", initialLevel: -1, overlap: 2.4, expectedLevel: 0},
+		{name: "level_too_high_resets_to_zero", initialLevel: 10, overlap: 2.4, expectedLevel: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			settings := &conf.Settings{}
+			settings.Realtime.FalsePositiveFilter.Level = tt.initialLevel
+			settings.BirdNET.Overlap = tt.overlap
+
+			validateAndLogFilterConfig(settings)
+
+			assert.Equal(t, tt.expectedLevel, settings.Realtime.FalsePositiveFilter.Level)
+		})
+	}
+}
+
+// TestValidateAndLogFilterConfig_LogsByLevel pins which startup log
+// validateAndLogFilterConfig produces: level 0 goes to the disabled-filter
+// suggestion, an enabled level to the overlap check, which warns below the
+// level's minimum overlap. Every row also checks that the logs make no fixed
+// claim about the hardware a level needs. Not parallel: it replaces the global
+// logger.
+func TestValidateAndLogFilterConfig_LogsByLevel(t *testing.T) {
+	const (
+		disabledMsg   = `msg="False positive filtering is disabled"`
+		configuredMsg = `msg="False positive filtering configured"`
+		belowMinMsg   = `msg="Overlap below recommended minimum for filtering level"`
+	)
+	hardwareClaims := []string{"requires fast hardware", "RPi", "hardware_req"}
+
+	tests := []struct {
+		name       string
+		level      int
+		overlap    float64
+		wantMsg    string
+		notWantMsg string
+	}{
+		{name: "level_0_suggests_a_level", level: 0, overlap: 2.4, wantMsg: disabledMsg, notWantMsg: configuredMsg},
+		{name: "enabled_level_checks_the_overlap", level: 3, overlap: 2.4, wantMsg: configuredMsg, notWantMsg: disabledMsg},
+		{name: "level_4_at_minimum_overlap", level: 4, overlap: 2.7, wantMsg: configuredMsg, notWantMsg: belowMinMsg},
+		{name: "level_4_below_minimum_overlap_warns", level: 4, overlap: 2.0, wantMsg: belowMinMsg, notWantMsg: configuredMsg},
+		{name: "level_5_at_minimum_overlap", level: 5, overlap: 2.8, wantMsg: configuredMsg, notWantMsg: belowMinMsg},
+		{name: "level_5_below_minimum_overlap_warns", level: 5, overlap: 2.7, wantMsg: belowMinMsg, notWantMsg: configuredMsg},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := logtest.CaptureBuffer(t)
+			settings := &conf.Settings{}
+			settings.Realtime.FalsePositiveFilter.Level = tt.level
+			settings.BirdNET.Overlap = tt.overlap
+
+			validateAndLogFilterConfig(settings)
+
+			out := buf.String()
+			assert.Contains(t, out, tt.wantMsg)
+			assert.NotContains(t, out, tt.notWantMsg)
+			for _, claim := range hardwareClaims {
+				assert.NotContains(t, out, claim, "the logs must not claim fixed hardware needs")
+			}
+		})
+	}
+}
+
+// TestCalculateBatMinDetections verifies the bat-specific minDetections calculation
+// for all filter levels. The bat model uses a fixed 50% overlap (1.5s step for 3s clip),
+// yielding 4 possible detections in a 6-second reference window.
+func TestCalculateBatMinDetections(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		level       int
+		expectedMin int
+	}{
+		{name: "level_0_off", level: 0, expectedMin: 1},
+		{name: "level_1_lenient", level: 1, expectedMin: 1},  // ceil(4 * 0.20) = 1
+		{name: "level_2_moderate", level: 2, expectedMin: 2}, // ceil(4 * 0.30) = 2
+		{name: "level_3_balanced", level: 3, expectedMin: 2}, // ceil(4 * 0.50) = 2
+		{name: "level_4_strict", level: 4, expectedMin: 3},   // ceil(4 * 0.60) = 3
+		{name: "level_5_maximum", level: 5, expectedMin: 3},  // ceil(4 * 0.70) = 3
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			settings := &conf.Settings{}
+			settings.Bat.FalsePositiveFilter.Level = tt.level
+			result := calculateBatMinDetections(settings)
+			assert.Equal(t, tt.expectedMin, result,
+				"bat level %d should require %d detections", tt.level, tt.expectedMin)
+		})
+	}
+}
+
+// TestMinDetectionsForModel verifies that the model-aware router
+// dispatches to the correct calculation based on model ID.
+func TestMinDetectionsForModel(t *testing.T) {
+	t.Parallel()
+
+	settings := &conf.Settings{}
+	settings.Realtime.FalsePositiveFilter.Level = 3
+	settings.BirdNET.Overlap = 2.4
+	settings.Bat.FalsePositiveFilter.Level = 3
+
+	birdResult := MinDetectionsForModel(settings, "BirdNET_V2.4", classifier.ConfiguredBaseOverlap(settings))
+	batResult := MinDetectionsForModel(settings, "Bat", classifier.ConfiguredBaseOverlap(settings))
+
+	// Bird: level 3, overlap 2.4, step 0.6s, max 10, 50% = 5
+	assert.Equal(t, 5, birdResult, "BirdNET model should use bird FP filter calculation")
+	// Bat: level 3, fixed 1.5s step, max 4, 50% = 2
+	assert.Equal(t, 2, batResult, "Bat model should use bat FP filter calculation")
+}
+
+// TestGetBaseConfidenceThreshold_CustomOverridesModel verifies that per-species
+// custom thresholds take precedence over model-specific global thresholds.
+func TestGetBaseConfidenceThreshold_CustomOverridesModel(t *testing.T) {
+	t.Parallel()
+
+	settings := &conf.Settings{}
+	settings.BirdNET.Threshold = 0.7
+	settings.Bat.Threshold = 0.3
+	settings.Realtime.Species.Config = map[string]conf.SpeciesConfig{
+		"common pipistrelle": {Threshold: 0.5},
+	}
+
+	p := &Processor{Settings: settings}
+
+	threshold := p.getBaseConfidenceThreshold(settings, "Common Pipistrelle", "Pipistrellus pipistrellus", "Bat")
+	assert.InDelta(t, 0.5, float64(threshold), 0.001, "custom species threshold should override bat global threshold")
+}
+
+// TestModelGlobalConfidenceThreshold verifies the per-model base threshold
+// selection: Bat and BSG-BAT always use their own thresholds, Perch v2 and BirdNET v3.0 use
+// theirs only when their override toggle is on, and everything else follows the
+// primary BirdNET threshold.
+func TestModelGlobalConfidenceThreshold(t *testing.T) {
+	t.Parallel()
+
+	newSettings := func() *conf.Settings {
+		s := &conf.Settings{}
+		s.BirdNET.Threshold = 0.8
+		s.Bat.Threshold = 0.3
+		s.BSGBat.Threshold = 0.4
+		s.Perch.Threshold = 0.5
+		s.BirdNETV3.Threshold = 0.6
+		return s
+	}
+
+	tests := []struct {
+		name          string
+		modelID       string
+		perchOverride bool
+		v3Override    bool
+		want          float64
+	}{
+		{"birdnet primary uses birdnet threshold", "BirdNET_V2.4", false, false, 0.8},
+		{"bat always uses bat threshold", classifier.RegistryIDBat, false, false, 0.3},
+		{"bsg-bat always uses its own threshold", classifier.RegistryIDBSGBat, false, false, 0.4},
+		{"perch without override follows birdnet", classifier.RegistryIDPerchV2, false, false, 0.8},
+		{"perch with override uses perch threshold", classifier.RegistryIDPerchV2, true, false, 0.5},
+		{"birdnetv3 without override follows birdnet", classifier.RegistryIDBirdNETV3, false, false, 0.8},
+		{"birdnetv3 with override uses its threshold", classifier.RegistryIDBirdNETV3, false, true, 0.6},
+		{"unknown model follows birdnet", "SomeOtherModel", true, true, 0.8},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			settings := newSettings()
+			settings.Perch.OverrideThreshold = tt.perchOverride
+			settings.BirdNETV3.OverrideThreshold = tt.v3Override
+
+			got := modelGlobalConfidenceThreshold(settings, tt.modelID)
+			assert.InDelta(t, tt.want, float64(got), 0.001)
+		})
+	}
+}
+
+// TestGetBaseConfidenceThreshold_ModelRouting verifies getBaseConfidenceThreshold
+// passes the detection's model ID on to the model's global threshold: BirdNET
+// uses the BirdNET threshold and Bat its own, Perch v2 follows the BirdNET
+// threshold unless the Perch override toggle is enabled, and a per-species custom
+// threshold still wins regardless of the toggle.
+func TestGetBaseConfidenceThreshold_ModelRouting(t *testing.T) {
+	t.Parallel()
+
+	settings := &conf.Settings{}
+	settings.BirdNET.Threshold = 0.8
+	settings.Perch.Threshold = 0.5
+	settings.Bat.Threshold = 0.3
+
+	p := &Processor{Settings: settings}
+
+	// BirdNET and Bat each use their own global threshold.
+	bird := p.getBaseConfidenceThreshold(settings, "Common Pipistrelle", "Pipistrellus pipistrellus", classifier.RegistryIDBirdNETV24)
+	assert.InDelta(t, 0.8, float64(bird), 0.001, "bird model should use BirdNET threshold")
+	bat := p.getBaseConfidenceThreshold(settings, "Common Pipistrelle", "Pipistrellus pipistrellus", classifier.RegistryIDBat)
+	assert.InDelta(t, 0.3, float64(bat), 0.001, "bat model should use Bat threshold")
+
+	// Override off: Perch follows BirdNET.
+	settings.Perch.OverrideThreshold = false
+	off := p.getBaseConfidenceThreshold(settings, "American Robin", "Turdus migratorius", classifier.RegistryIDPerchV2)
+	assert.InDelta(t, 0.8, float64(off), 0.001, "perch without override should follow BirdNET threshold")
+
+	// Override on: Perch uses its own threshold.
+	settings.Perch.OverrideThreshold = true
+	on := p.getBaseConfidenceThreshold(settings, "American Robin", "Turdus migratorius", classifier.RegistryIDPerchV2)
+	assert.InDelta(t, 0.5, float64(on), 0.001, "perch with override should use Perch threshold")
+
+	// Per-species custom threshold wins even with the override on.
+	settings.Realtime.Species.Config = map[string]conf.SpeciesConfig{
+		"american robin": {Threshold: 0.42},
+	}
+	custom := p.getBaseConfidenceThreshold(settings, "American Robin", "Turdus migratorius", classifier.RegistryIDPerchV2)
+	assert.InDelta(t, 0.42, float64(custom), 0.001, "custom species threshold should override the perch override")
+}
+
+// TestValidateAndLogBatFilterConfig verifies that invalid bat FP filter levels
+// are reset to 0 and valid levels are accepted.
+func TestValidateAndLogBatFilterConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid_level_preserved", func(t *testing.T) {
+		t.Parallel()
+		settings := &conf.Settings{}
+		settings.Bat.FalsePositiveFilter.Level = 3
+		validateAndLogBatFilterConfig(settings)
+		assert.Equal(t, 3, settings.Bat.FalsePositiveFilter.Level)
+	})
+
+	t.Run("invalid_level_reset_to_0", func(t *testing.T) {
+		t.Parallel()
+		settings := &conf.Settings{}
+		settings.Bat.FalsePositiveFilter.Level = 99
+		validateAndLogBatFilterConfig(settings)
+		assert.Equal(t, 0, settings.Bat.FalsePositiveFilter.Level)
+	})
+
+	t.Run("level_0_accepted", func(t *testing.T) {
+		t.Parallel()
+		settings := &conf.Settings{}
+		settings.Bat.FalsePositiveFilter.Level = 0
+		validateAndLogBatFilterConfig(settings)
+		assert.Equal(t, 0, settings.Bat.FalsePositiveFilter.Level)
+	})
+}
+
+// TestFPInterval_MatchesBufferInterval is the regression guard for issue #4096:
+// the analysis step the false-positive filter assumes when computing
+// minDetections must equal the step the allocated analysis buffer actually
+// advances by (ModelSpec.BufferInterval with the resolved overlap). Before the
+// fix the buffer was hardcoded at 50% while the FP math used the configured
+// overlap, so the two diverged and legitimate detections were discarded.
+//
+// The filter's count is compared with minDetectionsForSegment fed the buffer's
+// own step, so a change to the segment length the filter derives (or to the
+// buffer step) makes the two counts differ at some level.
+func TestFPInterval_MatchesBufferInterval(t *testing.T) {
+	t.Parallel()
+
+	// BirdNET (3s clip): the buffer advances by clip minus overlap, and the
+	// filter's count must be the one that step gives at every enabled level.
+	for _, overlap := range []float64{0.0, 1.0, 1.5, 2.0, 2.4, 2.9} {
+		s := &conf.Settings{}
+		s.BirdNET.Overlap = overlap
+		base := classifier.ConfiguredBaseOverlap(s)
+		spec, ok := classifier.RegistrySpec(classifier.RegistryIDBirdNETV24, s)
+		require.True(t, ok)
+		bufferStep := spec.BufferInterval(classifier.ResolveModelOverlap(classifier.RegistryIDBirdNETV24, spec, base)).Seconds()
+		assert.InDelta(t, classifier.AnalysisBaseClipLength.Seconds()-overlap, bufferStep, 1e-6,
+			"overlap %.1f: buffer step %.3fs is not clip minus overlap", overlap, bufferStep)
+
+		for level := 1; level <= 5; level++ {
+			s.Realtime.FalsePositiveFilter.Level = level
+			assert.Equal(t, minDetectionsForSegment(bufferStep, level), calculateMinDetectionsFromSettings(s, base),
+				"overlap %.1f level %d: the filter's step differs from the buffer step %.3fs", overlap, level, bufferStep)
+		}
+	}
+
+	// Bat: fixed 50% overlap gives a fixed 1.5s step whatever the configured
+	// overlap, and both bat routes must count with that step.
+	s := &conf.Settings{}
+	s.BirdNET.Overlap = 2.4 // ignored for bat
+	base := classifier.ConfiguredBaseOverlap(s)
+	batSpec, ok := classifier.RegistrySpec(classifier.RegistryIDBat, s)
+	require.True(t, ok)
+	batStep := batSpec.BufferInterval(classifier.ResolveModelOverlap(classifier.RegistryIDBat, batSpec, base)).Seconds()
+	assert.InDelta(t, 1.5, batStep, 1e-6, "bat step must stay fixed at 1.5s regardless of overlap")
+
+	for level := 1; level <= 5; level++ {
+		s.Bat.FalsePositiveFilter.Level = level
+		want := minDetectionsForSegment(batStep, level)
+		assert.Equal(t, want, calculateBatMinDetections(s), "bat level %d via calculateBatMinDetections", level)
+		assert.Equal(t, want, MinDetectionsForModel(s, classifier.RegistryIDBat, base), "bat level %d via MinDetectionsForModel", level)
+	}
+}
+
+// TestMinDetectionsForModel_PerModelClip verifies that the runtime flush
+// path (MinDetectionsForModel) aligns the FP confirmation window with the
+// buffer cadence per model: BirdNET (3s) stays identical to the bird default,
+// while a 5s model (Perch) derives its step from its own clip and overlap so the
+// two subsystems agree (issue #4096).
+func TestMinDetectionsForModel_PerModelClip(t *testing.T) {
+	t.Parallel()
+
+	for _, overlap := range []float64{0.0, 1.5, 2.4} {
+		s := &conf.Settings{}
+		s.Realtime.FalsePositiveFilter.Level = 3
+		s.BirdNET.Overlap = overlap
+
+		// BirdNET 3s: routed path must equal the unchanged bird default.
+		assert.Equal(t, calculateMinDetectionsFromSettings(s, classifier.ConfiguredBaseOverlap(s)),
+			MinDetectionsForModel(s, "BirdNET_V2.4", classifier.ConfiguredBaseOverlap(s)),
+			"BirdNET routed minDetections must match the bird default (overlap %.1f)", overlap)
+
+		// Perch 5s: FP step must equal the model's buffer step (ratio-scaled overlap).
+		perchSpec := classifier.ModelRegistry[classifier.RegistryIDPerchV2].Spec
+		wantStep := perchSpec.BufferInterval(classifier.ResolveModelOverlap(classifier.RegistryIDPerchV2, perchSpec, classifier.ConfiguredBaseOverlap(s))).Seconds()
+		wantMin := minDetectionsForSegment(wantStep, 3)
+		assert.Equal(t, wantMin, MinDetectionsForModel(s, classifier.RegistryIDPerchV2, classifier.ConfiguredBaseOverlap(s)),
+			"Perch routed minDetections must derive from its 5s buffer step (overlap %.1f)", overlap)
+	}
+}
+
+// TestMinDetections_UsesEffectiveBaseOverlap pins that the confirmation count is
+// derived from the effective base overlap (the cadence cap) and not from the
+// configured birdnet.overlap, so the count matches the buffer's real step.
+func TestMinDetections_UsesEffectiveBaseOverlap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		modelID   string
+		level     int
+		configure float64
+		effective time.Duration
+		want      int
+	}{
+		{"level 5 capped 3s path", "BirdNET_V2.4", 5, 2.8, 1800 * time.Millisecond, 4}, // step 1.2s: ceil(5*0.7) = 4
+		{"level 5 uncapped 3s path", "BirdNET_V2.4", 5, 2.8, 2800 * time.Millisecond, 21},
+		{"level 5 capped Perch 5s", classifier.RegistryIDPerchV2, 5, 2.8, 1800 * time.Millisecond, 3}, // overlap 3.0s, step 2.0s: ceil(3*0.7) = 3
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := &conf.Settings{}
+			s.Realtime.FalsePositiveFilter.Level = tt.level
+			s.BirdNET.Overlap = tt.configure
+			assert.Equal(t, tt.want, MinDetectionsForModel(s, tt.modelID, tt.effective))
+		})
+	}
+
+	t.Run("bat ignores base overlap", func(t *testing.T) {
+		t.Parallel()
+		s := &conf.Settings{}
+		s.Bat.FalsePositiveFilter.Level = 4
+		a := MinDetectionsForModel(s, classifier.RegistryIDBat, 0)
+		b := MinDetectionsForModel(s, classifier.RegistryIDBat, 2800*time.Millisecond)
+		assert.Equal(t, a, b)
+	})
+}
+
+// TestMinDetectionsForSpec_FixedStepBaseClip pins that a model with the 3s base
+// clip and a fixed StepSamples takes its confirmation count from its own fixed
+// step, not from the base overlap, while a 3s spec without one keeps the bird path.
+func TestMinDetectionsForSpec_FixedStepBaseClip(t *testing.T) {
+	t.Parallel()
+
+	const (
+		level       = 3
+		sampleRate  = 48000
+		stepSamples = sampleRate // a fixed one second step
+		modelID     = "fixed-step-test"
+	)
+	s := &conf.Settings{}
+	s.Realtime.FalsePositiveFilter.Level = level
+
+	fixed := classifier.ModelSpec{
+		SampleRate:  sampleRate,
+		ClipLength:  classifier.AnalysisBaseClipLength,
+		StepSamples: stepSamples,
+	}
+	plain := classifier.ModelSpec{SampleRate: sampleRate, ClipLength: classifier.AnalysisBaseClipLength}
+	want := minDetectionsForSegment(time.Second.Seconds(), level)
+
+	for _, baseOverlap := range []time.Duration{0, 1500 * time.Millisecond, 2400 * time.Millisecond} {
+		assert.Equal(t, want, minDetectionsForSpec(s, modelID, fixed, baseOverlap),
+			"fixed-step 3s spec must use its own step (base overlap %v)", baseOverlap)
+		assert.Equal(t, calculateMinDetectionsFromSettings(s, baseOverlap),
+			minDetectionsForSpec(s, modelID, plain, baseOverlap),
+			"3s spec without a fixed step must keep the bird path (base overlap %v)", baseOverlap)
+	}
+	// The fixed step must diverge from the bird path at zero overlap, or the
+	// assertions above would not tell the two branches apart.
+	assert.NotEqual(t, want, calculateMinDetectionsFromSettings(s, 0))
+}
+
+func TestProcessorEffectiveBaseOverlap_NilBnUsesConfigured(t *testing.T) {
+	t.Parallel()
+	s := &conf.Settings{}
+	s.BirdNET.Overlap = 2.4
+	p := &Processor{}
+	assert.Equal(t, 2400*time.Millisecond, p.effectiveBaseOverlap(s))
+}
+
+// TestMinDetections_ParityFixture pins the confirmation counts in the fixture
+// shared with the frontend (frontend fpCadence.test.ts reads the same file), so
+// the settings page's estimate before saving cannot drift from the backend.
+func TestMinDetections_ParityFixture(t *testing.T) {
+	t.Parallel()
+
+	data, err := os.ReadFile(filepath.Join("testdata", "fp_confirmations.json"))
+	require.NoError(t, err)
+	var rows []struct {
+		ModelID       string  `json:"modelId"`
+		ClipMs        int64   `json:"clipMs"`
+		StepFrames    int     `json:"stepFrames"` // BSG-BAT analysis step; 0 is unset
+		OverlapSec    float64 `json:"overlapSec"`
+		Level         int     `json:"level"`
+		Confirmations int     `json:"confirmations"`
+	}
+	require.NoError(t, json.Unmarshal(data, &rows))
+	require.NotEmpty(t, rows)
+
+	for _, row := range rows {
+		info, ok := classifier.ModelRegistry[row.ModelID]
+		require.True(t, ok, row.ModelID)
+		assert.Equal(t, row.ClipMs, info.Spec.ClipLength.Milliseconds(), "fixture clip of %s", row.ModelID)
+		s := &conf.Settings{}
+		s.Realtime.FalsePositiveFilter.Level = row.Level
+		// The bat-group models read their own filter level and BSG-BAT its own step.
+		s.Bat.FalsePositiveFilter.Level = row.Level
+		s.BSGBat.StepFrames = row.StepFrames
+		s.BirdNET.Overlap = row.OverlapSec
+		assert.Equal(t, row.Confirmations, MinDetectionsForModel(s, row.ModelID, classifier.ConfiguredBaseOverlap(s)),
+			"%s overlap %.1f step %d frames level %d", row.ModelID, row.OverlapSec, row.StepFrames, row.Level)
+	}
+}
+
+// TestBatGroupMinDetections pins that a bat-group model's confirmation count uses
+// the bat filter level and the step of its own spec and resolved overlap: Bat keeps
+// the count calculateBatMinDetections gives, and a model with a shorter step gets
+// minDetectionsForSegment for that step.
+func TestBatGroupMinDetections(t *testing.T) {
+	t.Parallel()
+
+	batSpec := classifier.ModelRegistry[classifier.RegistryIDBat].Spec
+	const (
+		batStepSecs = 1.5 // 3 s clip, fixed 50% overlap
+		// batIgnoredBaseOverlap is a base overlap the fixed-overlap Bat model must ignore.
+		batIgnoredBaseOverlap = 2 * time.Second
+		customID              = "custom-bat-group"
+		customStepSecs        = 0.5
+		customClip            = 3 * time.Second
+		customOverlapBy       = 2500 * time.Millisecond // 3 s clip - 2.5 s overlap = 0.5 s step
+	)
+	customSpec := classifier.ModelSpec{SampleRate: 48000, ClipLength: customClip}
+
+	for level := 0; level <= 5; level++ {
+		s := &conf.Settings{}
+		s.Bat.FalsePositiveFilter.Level = level
+		s.Realtime.FalsePositiveFilter.Level = 0 // the bird level must not leak in
+
+		assert.Equal(t, minDetectionsForSegment(batStepSecs, level),
+			batGroupMinDetections(s, classifier.RegistryIDBat, batSpec, classifier.ConfiguredBaseOverlap(s)),
+			"Bat count must be unchanged at level %d", level)
+		assert.Equal(t, minDetectionsForSegment(batStepSecs, level),
+			batGroupMinDetections(s, classifier.RegistryIDBat, batSpec, batIgnoredBaseOverlap),
+			"Bat count must ignore the base overlap at level %d", level)
+		assert.Equal(t, minDetectionsForSegment(customStepSecs, level),
+			batGroupMinDetections(s, customID, customSpec, customOverlapBy),
+			"bat-group model with a %.1f s step at level %d", customStepSecs, level)
+	}
+}
+
+// TestMinDetectionsForModel_BSGBatConfiguredStep pins that both false positive
+// sites read the configured BSG-BAT step, not the static registry default: the
+// confirmation count and the visibility threshold follow bsgbat.stepframes and
+// the bat filter level.
+func TestMinDetectionsForModel_BSGBatConfiguredStep(t *testing.T) {
+	t.Parallel()
+
+	const minFrames = 100 // a step below the default, so a static read is visible
+	tests := []struct {
+		frames int
+		level  int
+		want   int
+	}{
+		{minFrames, 2, 9}, {minFrames, 5, 21},
+		{conf.DefaultBSGBatStepFrames, 2, 4}, {conf.DefaultBSGBatStepFrames, 5, 9},
+		{conf.MaxBSGBatStepFrames, 2, 2}, {conf.MaxBSGBatStepFrames, 5, 5},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("frames_%d_level_%d", tt.frames, tt.level), func(t *testing.T) {
+			t.Parallel()
+			s := &conf.Settings{}
+			s.BSGBat.StepFrames = tt.frames
+			s.Bat.FalsePositiveFilter.Level = tt.level
+
+			got := MinDetectionsForModel(s, classifier.RegistryIDBSGBat, 0)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, CalculateVisibilityThreshold(got),
+				precomputeVisibilityThresholds(s, 0).getThreshold(classifier.RegistryIDBSGBat))
+		})
+	}
+}
+
+// TestPrecomputeVisibilityThresholds_BatEntry pins that the Bat model keeps its
+// visibility threshold, derived from the bat filter level.
+func TestPrecomputeVisibilityThresholds_BatEntry(t *testing.T) {
+	t.Parallel()
+
+	s := &conf.Settings{}
+	s.Bat.FalsePositiveFilter.Level = 4
+	vt := precomputeVisibilityThresholds(s, 0)
+	// Level 4 gives 3 confirmations over the 1.5 s step, so the threshold is 2;
+	// the bird default at filter level 0 is 1, so a dropped Bat entry is visible.
+	const wantBatVisibility = 2
+	assert.Equal(t, wantBatVisibility, vt.getThreshold(classifier.RegistryIDBat))
+}
+
+// TestIsBatGroupModel pins the taxon-group predicate behind the ultrasonic filter
+// and the FP routing.
+func TestIsBatGroupModel(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, isBatGroupModel(classifier.RegistryIDBat))
+	assert.False(t, isBatGroupModel(classifier.RegistryIDBirdNETV24))
+	assert.False(t, isBatGroupModel("not-a-model"))
+}
+
+// TestMinDetectionsForModel_RegisteredBatGroupModel pins that the public routing
+// in MinDetectionsForModel and precomputeVisibilityThresholds covers every
+// registered bat-group model, not only the Bat ID: such a model uses the bat
+// filter level and the step of its own resolved overlap.
+func TestMinDetectionsForModel_RegisteredBatGroupModel(t *testing.T) {
+	// Not parallel: mutates the package-global classifier.ModelRegistry.
+	const (
+		otherBatID    = "test-other-bat-group"
+		otherOverlap  = 2800 * time.Millisecond // 3 s clip - 2.8 s overlap = 0.2 s step
+		otherStepSecs = 0.2
+		batLevel      = 4
+	)
+	// A copy of the Bat entry under another ID keeps its bat taxon group.
+	info := classifier.ModelRegistry[classifier.RegistryIDBat]
+	info.ID = otherBatID
+	classifier.ModelRegistry[otherBatID] = info
+	t.Cleanup(func() { delete(classifier.ModelRegistry, otherBatID) })
+
+	s := &conf.Settings{}
+	s.Bat.FalsePositiveFilter.Level = batLevel
+	s.Realtime.FalsePositiveFilter.Level = 0 // a bird path fallback would return 1
+
+	want := minDetectionsForSegment(otherStepSecs, batLevel)
+	require.NotEqual(t, want, calculateBatMinDetections(s),
+		"the custom step must give a count the Bat step does not")
+	assert.Equal(t, want, MinDetectionsForModel(s, otherBatID, otherOverlap),
+		"a registered bat-group model must route to the bat filter")
+
+	vt := precomputeVisibilityThresholds(s, otherOverlap)
+	batVisibility := CalculateVisibilityThreshold(calculateBatMinDetections(s))
+	require.NotContains(t, []int{vt.getThreshold(""), batVisibility}, CalculateVisibilityThreshold(want),
+		"the bat-group threshold must differ from the bird default and the Bat step's threshold")
+	assert.Equal(t, CalculateVisibilityThreshold(want), vt.getThreshold(otherBatID),
+		"a registered bat-group model must get its own visibility threshold")
+}
