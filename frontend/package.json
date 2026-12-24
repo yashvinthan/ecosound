@@ -120,8 +120,8 @@
     "prettier-plugin-svelte": "^4.1.1",
     "stylelint": "^17.13.0",
     "stylelint-config-standard": "^40.0.0",
-    "svelte": "^5.57.1",
-    "svelte-check": "^4.7.7",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.1",
     "svelte-eslint-parser": "^1.8.0",
     "tailwindcss": "^4.2",
     "typescript": "^6.0.3",
@@ -140,7 +140,7 @@
     "d3-time-format": "^4.1.0",
     "hls.js": "^1.7.3",
     "maplibre-gl": "^6.10.0",
-    "svelte-dnd-action": "^0.9.76"
+    "svelte-dnd-action": "^0.9.82"
   },
   "bundleDependencies": [
     "svelte"
